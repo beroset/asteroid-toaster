@@ -13,7 +13,7 @@ You can then use any browser to remotely monitor and control builds.  A example 
 You can also view the status of any particular project as shown in the screen shot below.
 <p align="center">
 <img src="images/anthias.png" alt="single project screen shot" width="712"></br>
-<i>Figure 1: Example iPhone browser screen shot</i>
+<i>Figure 2: single project screen shot</i>
 </p>
 
 ## Build the container
