@@ -3,9 +3,16 @@ A containerized web-ui builder for AsteroidOS
 
 ## About asteroid-toaster
 This project defines a software container using [`podman`](https://podman.io/) that can then be used to build AsteroidOS for any supported device or all of them, using the [`toaster`](https://docs.yoctoproject.org/toaster-manual/index.html) browser-based interface.  
+
 You can then use any browser to remotely monitor and control builds.  A example screen from an iPhone 14 browser is shown below:
 <p align="center">
-<img src="images/screenshot.png" alt="iPhone screen shot" width="300"></br>
+<img src="images/screenshot.png" alt="iPhone screen shot" width="393"></br>
+<i>Figure 1: Example iPhone browser screen shot</i>
+</p>
+
+You can also view the status of any particular project as shown in the screen shot below.
+<p align="center">
+<img src="images/anthias.png" alt="single project screen shot" width="712"></br>
 <i>Figure 1: Example iPhone browser screen shot</i>
 </p>
 
