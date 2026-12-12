@@ -1,0 +1,51 @@
+# asteroid-toaster
+A containerized web-ui builder for AsteroidOS
+
+## About asteroid-toaster
+This project defines a software container using [`podman`](https://podman.io/) that can then be used to build AsteroidOS for any supported device or all of them, using the [`toaster`](https://docs.yoctoproject.org/toaster-manual/index.html) browser-based interface.  
+You can then use any browser to remotely monitor and control builds. 
+
+## Build the container
+The software container needs to be built first.  To build directly from the git repository and set it up to build the lastest version (`master` branch):
+
+```
+podman build -t asteroid-toaster:latest --build-arg ASTEROID_BRANCH=master --build-arg TAR_VERSION= https://github.com/beroset/asteroid-toaster.git
+```
+**IMPORTANT**:  omitting these `--build-arg` options will result in the container defaulting to the older 2.0 release which is not compatible with the `master` branch.
+
+## Starting the container
+Create a directory `asteroid-toaster` and then run the container:
+
+```
+podman run -d --name asteroid-toaster --replace --userns keep-id -p 0.0.0.0:8000:8000 -e RM_WORK=1 -v ~/asteroid-toaster:/asteroid:z asteroid-toaster
+```
+
+This runs the container in detached mode (`-d`), creating a running instance named "asteroid-toaster" (`--name asteroid-toaster`), replacing an existing container named "asteroid-toaster" if it exists (`--replace`).
+It keeps the existing user id (`--userns keep-id`) and exposes the IPv4 port 8000 in the container as port 8000 on the host.  
+It further specifies that [`RM_WORK`](https://docs.yoctoproject.org/dev/ref-manual/classes.html#ref-classes-rm-work) should be used, which saves a lot of disk space by deleting the work directory after each successful recipe build.
+
+## Using the container
+You can check to see if the container is fully initialized by either launching a browser and and opening the toaster UI running in the container:
+
+```
+xdg-open http://localhost:8000
+```
+
+Or from the command line you can wait for a "Toaster is ready" message by monitoring the container's log.
+
+```
+podman logs -f asteroid-toaster
+```
+
+To queue a single build (`dory` in this example) from the command line, use this:
+```
+podman exec asteroid-toaster asteroid-toaster queue dory
+```
+
+You can also specify multiple watch code names on that same command line, or you can build all of them by not specifying any names:
+
+```
+podman exec asteroid-toaster asteroid-toaster queue
+```
+
+
