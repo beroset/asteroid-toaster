@@ -476,11 +476,26 @@ cmd_list() {
     run_projects_py list "${selected[@]}"
 }
 
+cmd_help() {
+    echo "Commands:"
+    echo "   start            (default) fetch layers, prepare one build dir per watch,"
+    echo "                    start Toaster and import/refresh one project per watch"
+    echo "   update           like `prepare-build.sh update`: pull the asteroid repo"
+    echo "                    and every layer, then exit (restart the container after)"
+    echo "   queue [m ...]    queue $IMAGE_TARGET builds (all selected watches if none"
+    echo "                    given) in the running Toaster; use with `podman exec`"
+    echo "   list             show the watches and their Toaster projects"
+    echo "   clear            cancel every queued or unfinished build, stop any running"
+    echo "                    bitbake and free Toaster's build slot (a clean slate)"
+    echo "   anything else    is executed as-is (e.g. bash)"
+}
+
 case "${1:-start}" in
     start)  shift || true; cmd_start ;;
     update) shift; cmd_update ;;
     queue)  shift; cmd_queue "$@" ;;
     list)   shift; cmd_list ;;
+    help)   shift; cmd_help ;;
     clear)  shift; cmd_clear ;;
     *)      exec "$@" ;;
 esac
