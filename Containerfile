@@ -668,12 +668,18 @@ Since "toaster: support bitbake-setup" (bitbake 2.16), LocalhostBEController:
     of its release description, and counts anything unparseable as one.  That
     route needs an init-build-env file asteroid-toaster's builds don't have.
 
-This patches the class when Toaster imports it.  On older bitbake (2.12),
-where neither applies, it changes nothing.
+It also fixes the format of the variables Toaster writes into local.conf:
+  * the merged-config writer uses '%s="%s"', and bitbake 2.18 warns about each
+    line ("has a lack of whitespace around the assignment").
+
+This patches the module when Toaster imports it.  The two oe-core fixes only
+apply to bitbake >= 2.16; the spacing fix applies to every version.
 """
+import builtins
 import importlib.abc
 import importlib.util
 import os
+import re
 import sys
 
 _TARGET = "bldcontrol.localhostbecontroller"
@@ -700,12 +706,55 @@ def _find_oecore(layers):
     return None
 
 
+_ASSIGNMENT = re.compile(r'^([^\s="]+)="(.*)"\n?$', re.S)
+
+
+class _SpacedToasterSection:
+    """File wrapper: inside the TOASTER_CONFIG section, write NAME="v" as
+    NAME = "v".  Everything else (the user's own lines) passes through as is."""
+
+    def __init__(self, f):
+        self._f = f
+        self._in_section = False
+
+    def write(self, s):
+        if "TOASTER_CONFIG_PROLOG" in s:
+            self._in_section = True
+        elif "TOASTER_CONFIG_EPILOG" in s:
+            self._in_section = False
+        elif self._in_section:
+            m = _ASSIGNMENT.match(s)
+            if m:
+                s = '%s = "%s"\n' % (m.group(1), m.group(2))
+        return self._f.write(s)
+
+    def __enter__(self):
+        self._f.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        return self._f.__exit__(*exc)
+
+    def __getattr__(self, name):
+        return getattr(self._f, name)
+
+
+def _open(file, mode="r", *args, **kwargs):
+    f = builtins.open(file, mode, *args, **kwargs)
+    if "w" in mode and str(file).endswith(os.path.join("conf", "local.conf")):
+        return _SpacedToasterSection(f)
+    return f
+
+
 def _patch(module):
     cls = getattr(module, "LocalhostBEController", None)
     if cls is None or getattr(cls, "_asteroid_patched", False):
         return
+    # The module looks up open() in its own globals before builtins.
+    module.open = _open
+    cls._asteroid_patched = True
     if "oecore_dirname" not in cls.__init__.__code__.co_names:
-        return                  # pre-2.16 controller: nothing to fix
+        return                  # pre-2.16 controller: no oe-core fixes needed
     orig_set_layers = cls.setLayers
     orig_trigger = cls.triggerBuild
 
@@ -729,7 +778,6 @@ def _patch(module):
 
     cls.setLayers = setLayers
     cls.triggerBuild = triggerBuild
-    cls._asteroid_patched = True
 
 
 class _Finder(importlib.abc.MetaPathFinder):
