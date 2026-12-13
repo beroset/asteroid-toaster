@@ -1,5 +1,4 @@
 import os
-import sys
 from django.core.management import call_command
 from orm.models import (Project, ProjectLayer, ProjectTarget, ToasterSetting,
                         Release, BitbakeVersion, signal_runbuilds)
