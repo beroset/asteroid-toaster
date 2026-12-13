@@ -41,6 +41,10 @@ Each watch still has its own build directory (`build-<machine>`) with its own `c
 Because the `tmp` directory is shared, only one `bitbake` may run at a time: Toaster builds one watch at a time, so only run `bitbake` by hand while no Toaster build is running.
 To give each watch its own `tmp` directory instead, add `-e SHARE_TMPDIR=0`.
 
+Settings that should apply to every watch go in `~/asteroid-toaster/common.conf`, which every watch's `local.conf` includes.
+The container creates it on first start and never changes it afterwards.
+Put anything that changes how packages are built there (for example `INHIBIT_PACKAGE_DEBUG_SPLIT = "1"`) rather than in a single watch's `local.conf`: watches with different settings would keep re-running each other's tasks in the shared `tmp` directory.
+
 ## Using the container
 You can check to see if the container is fully initialized by either launching a browser and and opening the toaster UI running in the container:
 

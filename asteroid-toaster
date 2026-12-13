@@ -45,6 +45,7 @@ TOASTER_BUILDDIR="$WORKDIR/toaster"   # Toaster's own build dir
 # ("toaster: support bitbake-setup"). `start` records the one bin/toaster
 # picked here, so queue/list open the same database.
 TOASTER_DIR_FILE="$TOASTER_BUILDDIR/.asteroid-toaster-dir"
+COMMON_CONF="$WORKDIR/common.conf"    # your settings for every watch
 PORT=${TOASTER_PORT:-8000}
 IMAGE_TARGET=${IMAGE_TARGET:-asteroid-image}
 PROJECT_PREFIX=${PROJECT_PREFIX:-asteroid-}
@@ -167,6 +168,22 @@ layer_paths() {
         | while read -r l; do echo "$SRC/$l"; done
 }
 
+# Settings shared by every watch.  Created once and then left to the user.
+ensure_common_conf() {
+    [ -e "$COMMON_CONF" ] && return 0
+    cat > "$COMMON_CONF" <<'EOF'
+# Settings for every watch, included from each build-<machine>/conf/local.conf
+# after asteroid-toaster's own settings.  asteroid-toaster creates this file
+# once and never changes it.
+#
+# Put anything that changes task signatures here rather than in one watch's
+# local.conf.  All watches share one tmp/ and one sstate cache; watches with
+# different settings would keep re-running each other's tasks.
+#
+#INHIBIT_PACKAGE_DEBUG_SPLIT = "1"
+EOF
+}
+
 # One build dir per watch: the equivalent of `prepare-build.sh <machine>`,
 # with MACHINE written into local.conf instead of being exported.
 prepare_builddir() {
@@ -184,7 +201,17 @@ PACKAGE_CLASSES = "package_ipk"
 MACHINE = "$m"
 
 include conf/asteroid-toaster.inc
+include $COMMON_CONF
 EOF
+    fi
+    # local.conf files from before common.conf existed: add the include once,
+    # after the wrapper's settings so yours take precedence.
+    if ! grep -qxF "include $COMMON_CONF" "$b/conf/local.conf"; then
+        if grep -qxF 'include conf/asteroid-toaster.inc' "$b/conf/local.conf"; then
+            sed -i "\\|^include conf/asteroid-toaster.inc\$|a include $COMMON_CONF" "$b/conf/local.conf"
+        else
+            printf '\ninclude %s\n' "$COMMON_CONF" >> "$b/conf/local.conf"
+        fi
     fi
 
     # Settings owned by this wrapper; regenerated on every start.
@@ -328,6 +355,7 @@ cmd_start() {
         warn "SHARE_TMPDIR=1 with SHARE_HASHEQUIV=0: watches will keep re-running each other's tasks in the shared tmp/"
     fi
     log "Preparing build dirs for: ${selected[*]}"
+    ensure_common_conf
     local m
     for m in "${selected[@]}"; do prepare_builddir "$m"; done
 
