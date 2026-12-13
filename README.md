@@ -16,7 +16,7 @@ You can also view the status of any particular project as shown in the screen sh
 <i>Figure 2: single project screen shot</i>
 </p>
 
-## Build the container
+## Building the container
 The software container needs to be built first.  To build directly from the git repository and set it up to build the lastest version (`master` branch):
 
 ```
@@ -59,4 +59,10 @@ You can also specify multiple watch code names on that same command line, or you
 podman exec asteroid-toaster asteroid-toaster queue
 ```
 
+
+# Other commands
+You can get a list of the status of all projects:
+```
+podman exec asteroid-toaster asteroid-toaster list
+```
 
