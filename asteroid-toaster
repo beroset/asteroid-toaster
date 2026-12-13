@@ -1,0 +1,421 @@
+#!/usr/bin/env bash
+# Run Toaster with one project per AsteroidOS watch.
+#
+# Commands:
+#   start            (default) fetch layers, prepare one build dir per watch,
+#                    start Toaster and import/refresh one project per watch
+#   update           like `prepare-build.sh update`: pull the asteroid repo
+#                    and every layer, then exit (restart the container after)
+#   queue [m ...]    queue $IMAGE_TARGET builds (all selected watches if none
+#                    given) in the running Toaster; use with `podman exec`
+#   list             show the watches and their Toaster projects
+#   clear            cancel every queued or unfinished build, stop any running
+#                    bitbake and free Toaster's build slot (a clean slate)
+#   anything else    is executed as-is (e.g. bash)
+#
+# Environment:
+#   DEVICES          watches to set up, space or comma separated
+#                    (default: every device listed in prepare-build.sh)
+#   TOASTER_PORT     web port inside the container (default 8000)
+#   IMAGE_TARGET     image recipe to build (default asteroid-image)
+#   PROJECT_PREFIX   Toaster project name prefix (default "asteroid-")
+#   BB_NUMBER_THREADS, PARALLEL_MAKE
+#                    written into every build dir if set (~2 GB RAM per thread)
+#   RM_WORK=1        inherit rm_work to keep per-watch tmp/ small
+#   FULL_BUILDHISTORY=1
+#                    keep buildhistory's per-package records and git commits
+#                    (by default only the image data Toaster shows is kept)
+#   SHARE_HASHEQUIV=0
+#                    give each watch its own hash-equivalence database instead
+#                    of one shared one
+#   SRCREV_POLICY    BB_SRCREV_POLICY for every build dir (default "cache":
+#                    remember tag->commit lookups such as meta-asteroid's
+#                    SRCREV = "0.2.40", so a parse doesn't need GitHub each
+#                    time); set it empty for bitbake's default ("clear")
+#   AUTOBUILD=1      queue a build of every selected watch after start
+
+WORKDIR=${ASTEROID_WORKDIR:-/asteroid}
+SRC="$WORKDIR/src"
+TOASTER_BUILDDIR="$WORKDIR/toaster"   # Toaster's own build dir
+# Where Toaster keeps toaster.sqlite depends on the bitbake version: the
+# build dir's parent ($WORKDIR) up to 2.12, the build dir itself from 2.16
+# ("toaster: support bitbake-setup"). `start` records the one bin/toaster
+# picked here, so queue/list open the same database.
+TOASTER_DIR_FILE="$TOASTER_BUILDDIR/.asteroid-toaster-dir"
+PORT=${TOASTER_PORT:-8000}
+IMAGE_TARGET=${IMAGE_TARGET:-asteroid-image}
+PROJECT_PREFIX=${PROJECT_PREFIX:-asteroid-}
+
+log()  { printf '\e[32m[asteroid-toaster]\e[39m %s\n' "$*"; }
+warn() { printf '\e[35m[asteroid-toaster]\e[39m %s\n' "$*" >&2; }
+die()  { printf '\e[91m[asteroid-toaster]\e[39m %s\n' "$*" >&2; exit 1; }
+
+# With `--userns keep-id` HOME points at the host home, which does not exist here.
+if [ -z "${HOME:-}" ] || ! mkdir -p "$HOME" 2>/dev/null || [ ! -w "$HOME" ]; then
+    export HOME=/tmp/asteroid-home
+    mkdir -p "$HOME"
+fi
+
+[ "$(id -u)" -ne 0 ] || die "bitbake refuses to run as root; use 'podman run --userns keep-id' (or -u <uid>)"
+
+ensure_checkout() {
+    if [ ! -f "$WORKDIR/prepare-build.sh" ]; then
+        [ -z "$(ls -A "$WORKDIR" 2>/dev/null)" ] \
+            || die "$WORKDIR has no prepare-build.sh and is not empty; mount an asteroid checkout or an empty dir"
+        log "Cloning $ASTEROID_REPO ($ASTEROID_BRANCH) into $WORKDIR"
+        git clone -b "$ASTEROID_BRANCH" "$ASTEROID_REPO" "$WORKDIR" || die "clone failed"
+    fi
+}
+
+# Read the layer manifest (and, on branches that still have one, the device
+# list) straight from prepare-build.sh, so this stays in step with upstream.
+load_manifest() {
+    eval "$(sed -n -e '/^declare -a devices=/p' \
+                   -e '/^declare -a layers=(/,/^)/p' \
+                   -e '/^declare -a layers_conf=(/,/^)/p' "$WORKDIR/prepare-build.sh" \
+           | sed 's/^declare -a /declare -ga /')"   # -g: keep them global
+    [ ${#layers[@]} -gt 0 ] && [ ${#layers_conf[@]} -gt 0 ] || die "could not parse prepare-build.sh"
+}
+
+# Settle the device list and the DEVICES selection. Needs src/meta-smartwatch,
+# so call it after clone_layers.
+resolve_devices() {
+    # Newer prepare-build.sh (master) ships `devices=()` and fills it from
+    # meta-smartwatch's machine configs (one layer can hold several machines);
+    # do the same. 2.0 still has a fixed list, which is used as-is.
+    if [ ${#devices[@]} -eq 0 ]; then
+        mapfile -t devices < <(find "$SRC/meta-smartwatch" -path "*/conf/machine/*.conf" -type f \
+                                   -exec basename {} .conf \; 2>/dev/null | sort)
+    fi
+    [ ${#devices[@]} -gt 0 ] || die "no devices found (prepare-build.sh list empty and no machine configs in src/meta-smartwatch)"
+
+    if [ -n "${DEVICES:-}" ]; then
+        read -r -a selected <<< "${DEVICES//,/ }"
+        local d ok
+        for d in "${selected[@]}"; do
+            ok=false
+            for ok_d in "${devices[@]}"; do [ "$d" = "$ok_d" ] && ok=true; done
+            $ok || die "unknown device '$d' (known: ${devices[*]})"
+        done
+    else
+        selected=("${devices[@]}")
+    fi
+}
+
+# Same as prepare-build.sh's clone loop. Sequential on purpose: bitbake is
+# cloned inside oe-core.
+clone_layers() {
+    local entry dir url branch commit
+    for entry in "${layers[@]}"; do
+        read -r dir url branch commit <<< "$entry"
+        [ -d "$WORKDIR/$dir" ] && continue
+        # master pins some layers to a bare commit hash in the branch column,
+        # which `git clone -b` can't take: clone the default branch, then check
+        # the commit out.
+        if [[ $branch =~ ^[0-9a-f]{7,40}$ ]]; then
+            commit=$branch
+            log "Cloning $url in $dir at commit $commit"
+            git clone "$url" "$WORKDIR/$dir" || die "error cloning $dir"
+        else
+            log "Cloning branch $branch of $url in $dir"
+            git clone -b "$branch" "$url" "$WORKDIR/$dir" || die "error cloning $dir"
+        fi
+        if [ -n "$commit" ]; then git -C "$WORKDIR/$dir" checkout -q "$commit" || die "checkout $commit failed"; fi
+    done
+}
+
+# Same as prepare-build.sh's pull_dir.
+pull_dir() {
+    local dir=$1 branch=$2
+    [ -d "$dir/.git" ] || return 0
+    if git -C "$dir" symbolic-ref HEAD >/dev/null 2>&1; then
+        log "Pulling $dir"
+        if git -C "$dir" remote get-url upstream >/dev/null 2>&1; then
+            git -C "$dir" pull upstream --rebase "$branch"
+        else
+            git -C "$dir" pull --rebase
+        fi || warn "error pulling $dir"
+        git -C "$dir" checkout "$branch"
+    else
+        warn "Skipping $dir (detached HEAD)"
+    fi
+}
+
+update_layers() {
+    local entry dir url branch commit
+    # prepare-build.sh pulls "master" here, which would switch a 2.0 checkout
+    # to master; stay on whatever branch the checkout is on.
+    pull_dir "$WORKDIR" "$(git -C "$WORKDIR" rev-parse --abbrev-ref HEAD)"
+    for entry in "${layers[@]}"; do
+        read -r dir url branch commit <<< "$entry"
+        pull_dir "$WORKDIR/$dir" "$branch"
+    done
+}
+
+# Same layer set as prepare-build.sh's update_layer_config, as absolute paths
+# (Toaster's importer reads the file text and cannot expand ${SRCDIR}).
+layer_paths() {
+    local l
+    for l in "${layers_conf[@]}"; do echo "$SRC/$l"; done
+    (cd "$SRC" && find meta-smartwatch -mindepth 1 -name "*meta-*" -type d | sort) \
+        | while read -r l; do echo "$SRC/$l"; done
+}
+
+# One build dir per watch: the equivalent of `prepare-build.sh <machine>`,
+# with MACHINE written into local.conf instead of being exported.
+prepare_builddir() {
+    local m=$1
+    local b="$WORKDIR/build-$m" l
+    mkdir -p "$b/conf"
+
+    if [ ! -e "$b/conf/local.conf" ]; then
+        cat > "$b/conf/local.conf" <<EOF
+# Created by asteroid-toaster: equivalent of 'prepare-build.sh $m'.
+# Edit freely above the TOASTER_CONFIG section; Toaster rewrites that section
+# from its project settings on every build.
+DISTRO = "asteroid"
+PACKAGE_CLASSES = "package_ipk"
+MACHINE = "$m"
+
+include conf/asteroid-toaster.inc
+EOF
+    fi
+
+    # Settings owned by this wrapper; regenerated on every start.
+    {
+        echo "# Generated by asteroid-toaster on every start - do not edit."
+        echo "# Toaster event capture (what 'source toaster start' adds to local.conf):"
+        echo 'INHERIT += "toaster buildhistory"'
+        # Toaster only reads buildhistory/images/ (installed-package-sizes.txt,
+        # depends.dot); skip per-package history and the git commit each build.
+        # buildhistory keeps itself out of task signatures, so sstate is unaffected.
+        if [ "${FULL_BUILDHISTORY:-0}" != 1 ]; then
+            echo 'BUILDHISTORY_FEATURES = "image"'
+            echo 'BUILDHISTORY_COMMIT = "0"'
+        fi
+        # One hash-equivalence database for every watch.  sstate is already
+        # shared (DL_DIR/SSTATE_DIR in Toaster's settings); sharing this too
+        # means that when a task's inputs differ between watches but its output
+        # is identical, every task downstream of it is reused from sstate
+        # instead of rebuilt.  bitbake >= 2.18 has BB_HASHSERVE_DB_DIR; older
+        # versions keep the database in PERSISTENT_DIR (sqlite caches only).
+        if [ "${SHARE_HASHEQUIV:-1}" = 1 ]; then
+            if grep -q BB_HASHSERVE_DB_DIR "$SRC/oe-core/bitbake/lib/bb/cooker.py" 2>/dev/null; then
+                echo "BB_HASHSERVE_DB_DIR = \"$WORKDIR/hashserv\""
+            else
+                echo "PERSISTENT_DIR = \"$WORKDIR/persistent\""
+            fi
+        fi
+        [ -n "${BB_NUMBER_THREADS:-}" ] && echo "BB_NUMBER_THREADS = \"$BB_NUMBER_THREADS\""
+        [ -n "${PARALLEL_MAKE:-}" ]     && echo "PARALLEL_MAKE = \"$PARALLEL_MAKE\""
+        [ "${RM_WORK:-0}" = 1 ]         && echo 'INHERIT += "rm_work"'
+        # Recipes with a tag as SRCREV resolve it with `git ls-remote` on every
+        # parse; with "cache" the answer is kept in cache/local_srcrevisions.dat.
+        [ -n "${SRCREV_POLICY-cache}" ] && echo "BB_SRCREV_POLICY = \"${SRCREV_POLICY-cache}\""
+        true
+    } > "$b/conf/asteroid-toaster.inc"
+
+    # Base layer list, regenerated every start (like 'prepare-build.sh update').
+    # Layers added in the Toaster UI live in the TOASTER_CONFIG section that
+    # Toaster appends here before each build, so they are not lost.
+    {
+        echo '# Generated by asteroid-toaster from prepare-build.sh.'
+        echo 'BBPATH = "${TOPDIR}"'
+        echo 'BBFILES ?= ""'
+        echo
+        echo 'BBLAYERS = " \'
+        layer_paths | while read -r l; do echo "  $l \\"; done
+        echo '  "'
+    } > "$b/conf/bblayers.conf"
+}
+
+# Source oe-core's environment for Toaster's own build dir.
+toaster_env() {
+    [ -f "$SRC/oe-core/oe-init-build-env" ] || die "layers not fetched yet; run 'start' first"
+    if [ -s "$TOASTER_DIR_FILE" ]; then
+        TOASTER_DIR=$(cat "$TOASTER_DIR_FILE")
+    elif [ -f "$TOASTER_BUILDDIR/toaster.sqlite" ]; then
+        TOASTER_DIR="$TOASTER_BUILDDIR"
+    else
+        TOASTER_DIR="$WORKDIR"
+    fi
+    export TOASTER_DIR     # `toaster start` sets its own; this is for queue/list
+    pushd "$SRC/oe-core" >/dev/null
+    # shellcheck disable=SC1091
+    . ./oe-init-build-env "$TOASTER_BUILDDIR" >/dev/null || die "oe-init-build-env failed"
+    popd >/dev/null
+    TOASTER_MANAGE="python3 $SRC/oe-core/bitbake/lib/toaster/manage.py"
+}
+
+run_projects_py() {
+    local mode=$1; shift
+    AT_MODE=$mode AT_MACHINES="$*" AT_WORKDIR="$WORKDIR" AT_PREFIX="$PROJECT_PREFIX" \
+    AT_IMAGE="$IMAGE_TARGET" AT_LAYERS="$(layer_paths | tr '\n' ' ')" \
+    AT_OE_BRANCH="$(git -C "$SRC/oe-core" rev-parse --abbrev-ref HEAD 2>/dev/null)" \
+        $TOASTER_MANAGE shell < /usr/local/lib/asteroid-toaster/projects.py
+}
+
+# runbuilds dies if SIGUSR1 (Toaster's "new build queued" signal) arrives
+# before it installs a handler, which takes a few seconds after it starts.
+# Wait until /proc shows it catching SIGUSR1 (signal 10 = bit 0x200).
+runbuilds_ready() {
+    local pid mask i
+    for i in $(seq 1 120); do
+        pid=$(cat "$TOASTER_BUILDDIR/.runbuilds.pid" 2>/dev/null)
+        mask=$(awk '/^SigCgt:/ {print $2}' "/proc/$pid/status" 2>/dev/null)
+        if [ -n "$pid" ] && [ -n "$mask" ] && (( 0x$mask & 0x200 )); then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+queue_builds() {
+    if runbuilds_ready; then
+        run_projects_py queue "$@"
+    else
+        warn "Toaster's build runner isn't ready; queuing without waking it up"
+        AT_SIGNAL=0 run_projects_py queue "$@"
+    fi
+}
+
+BITBAKE_BIN() { echo "$SRC/oe-core/bitbake/bin/bitbake"; }  # matches bitbake, -server, -worker
+
+# A bitbake.lock left by a killed server holds its old port, and Toaster reads
+# the port from that file when it starts the next build there.  Only call this
+# when no bitbake is running.
+remove_stale_bitbake_files() {
+    local f
+    for f in "$WORKDIR"/build-*/bitbake.lock "$WORKDIR"/build-*/bitbake.sock; do
+        [ -e "$f" ] && rm -f -- "$f"
+    done
+    return 0
+}
+
+stop_toaster() {
+    log "Stopping Toaster"
+    # shellcheck disable=SC1090
+    (cd "$TOASTER_BUILDDIR" && . "$SRC/oe-core/bitbake/bin/toaster" stop) || true
+    [ -n "${TAIL_PID:-}" ] && kill "$TAIL_PID" 2>/dev/null
+    exit 0
+}
+
+cmd_start() {
+    ensure_checkout
+    load_manifest
+    clone_layers
+    resolve_devices
+    log "Preparing build dirs for: ${selected[*]}"
+    local m
+    for m in "${selected[@]}"; do prepare_builddir "$m"; done
+
+    toaster_env
+    rm -f "$TOASTER_BUILDDIR/.toastermain.pid" "$TOASTER_BUILDDIR/.runbuilds.pid"
+    mkdir -p "$TOASTER_BUILDDIR/toaster_logs"
+    remove_stale_bitbake_files
+    if [ -s "$TOASTER_DIR/toaster.sqlite" ]; then
+        # Nothing can be building yet: clear builds the last shutdown interrupted
+        # (migrate first in case bitbake was updated).
+        $TOASTER_MANAGE migrate --noinput >/dev/null \
+            && run_projects_py recover \
+            || warn "could not clear builds interrupted by the last shutdown"
+    fi
+    log "Starting Toaster on 0.0.0.0:$PORT (first start loads the layer index; this takes a while)"
+    # shellcheck disable=SC1091
+    . "$SRC/oe-core/bitbake/bin/toaster" start "webport=0.0.0.0:$PORT" || die "toaster start failed"
+    echo "$TOASTER_DIR" > "$TOASTER_DIR_FILE"
+    trap stop_toaster TERM INT HUP
+
+    log "Importing Toaster projects"
+    run_projects_py import "${selected[@]}" || die "project import failed"
+    [ "${AUTOBUILD:-0}" = 1 ] && queue_builds "${selected[@]}"
+
+    log "Toaster is ready: http://localhost:$PORT  (projects: ${PROJECT_PREFIX}<machine>)"
+    tail -n 0 -F "$TOASTER_BUILDDIR/toaster_logs/web.log" \
+                 "$TOASTER_BUILDDIR/toaster_logs/toaster_runbuilds.log" 2>/dev/null &
+    TAIL_PID=$!
+
+    # Stay up while both the web server and the build runner are alive.
+    local web bld
+    web=$(cat "$TOASTER_BUILDDIR/.toastermain.pid")
+    bld=$(cat "$TOASTER_BUILDDIR/.runbuilds.pid")
+    while kill -0 "$web" 2>/dev/null && kill -0 "$bld" 2>/dev/null; do
+        sleep 5 & wait $!
+    done
+    warn "A Toaster process exited; see $TOASTER_BUILDDIR/toaster_logs/"
+    stop_toaster
+}
+
+cmd_update() {
+    ensure_checkout
+    load_manifest
+    clone_layers
+    update_layers
+    log "Sources updated. Restart the container to refresh build dirs and projects."
+}
+
+cmd_queue() {
+    ensure_checkout
+    load_manifest
+    resolve_devices
+    [ $# -gt 0 ] && selected=("$@")
+    toaster_env
+    [ -f "$TOASTER_BUILDDIR/.runbuilds.pid" ] || die "Toaster is not running in this container"
+    [ -s "$TOASTER_DIR/toaster.sqlite" ] || die "no Toaster database at $TOASTER_DIR/toaster.sqlite; restart the container"
+    queue_builds "${selected[@]}"
+}
+
+cmd_clear() {
+    ensure_checkout
+    load_manifest
+    toaster_env
+    [ -s "$TOASTER_DIR/toaster.sqlite" ] || die "no Toaster database at $TOASTER_DIR/toaster.sqlite"
+    # Cancel the queue first so nothing new starts while bitbake shuts down.
+    run_projects_py clear || die "could not update the Toaster database"
+    local bb i
+    bb=$(BITBAKE_BIN)
+    if pgrep -f "$bb" >/dev/null; then
+        log "Stopping running bitbake"
+        pkill -TERM -f "$bb"
+        for i in $(seq 1 60); do pgrep -f "$bb" >/dev/null || break; sleep 1; done
+        pkill -KILL -f "$bb" 2>/dev/null && sleep 1
+    fi
+    remove_stale_bitbake_files
+    # Again, for anything Toaster's UI process wrote while bitbake exited.
+    run_projects_py clear
+    log "Queue cleared; nothing is building. Use 'queue' to start again."
+}
+
+cmd_list() {
+    ensure_checkout
+    load_manifest
+    resolve_devices
+    toaster_env
+    [ -s "$TOASTER_DIR/toaster.sqlite" ] || die "no Toaster database at $TOASTER_DIR/toaster.sqlite; start Toaster first"
+    run_projects_py list "${selected[@]}"
+}
+
+cmd_help() {
+    echo "Commands:"
+    echo "   start            (default) fetch layers, prepare one build dir per watch,"
+    echo "                    start Toaster and import/refresh one project per watch"
+    echo "   update           like `prepare-build.sh update`: pull the asteroid repo"
+    echo "                    and every layer, then exit (restart the container after)"
+    echo "   queue [m ...]    queue $IMAGE_TARGET builds (all selected watches if none"
+    echo "                    given) in the running Toaster; use with `podman exec`"
+    echo "   list             show the watches and their Toaster projects"
+    echo "   clear            cancel every queued or unfinished build, stop any running"
+    echo "                    bitbake and free Toaster's build slot (a clean slate)"
+    echo "   anything else    is executed as-is (e.g. bash)"
+}
+
+case "${1:-start}" in
+    start)  shift || true; cmd_start ;;
+    update) shift; cmd_update ;;
+    queue)  shift; cmd_queue "$@" ;;
+    list)   shift; cmd_list ;;
+    help)   shift; cmd_help ;;
+    clear)  shift; cmd_clear ;;
+    *)      exec "$@" ;;
+esac

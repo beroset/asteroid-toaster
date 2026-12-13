@@ -1,0 +1,4 @@
+# Keep the build context to what the Containerfile copies.
+.git
+images
+README.md
