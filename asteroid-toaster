@@ -11,6 +11,9 @@
 #   list             show the watches and their Toaster projects
 #   clear            cancel every queued or unfinished build, stop any running
 #                    bitbake and free Toaster's build slot (a clean slate)
+#   bitbake m [args] run bitbake by hand in watch m's build dir, e.g.
+#                    `bitbake dory -c clean linux-dory`; refused while
+#                    Toaster is building, and holds off Toaster meanwhile
 #   anything else    is executed as-is (e.g. bash)
 #
 # Environment:
@@ -436,6 +439,44 @@ cmd_clear() {
     log "Queue cleared; nothing is building. Use 'queue' to start again."
 }
 
+release_build_slot() {
+    if runbuilds_ready; then
+        run_projects_py release
+    else
+        AT_SIGNAL=0 run_projects_py release
+    fi
+}
+
+# bitbake by hand in one watch's build dir.  All watches share one TMPDIR and
+# bitbake's own lock is per build dir, so this must never overlap a Toaster
+# build: refuse if any bitbake is running, and hold Toaster's build slot
+# while it runs so no queued build starts meanwhile.
+cmd_bitbake() {
+    [ $# -ge 1 ] || die "usage: asteroid-toaster bitbake <machine> [bitbake arguments...]"
+    local m=$1 rc
+    shift
+    local b="$WORKDIR/build-$m"
+    ensure_checkout
+    load_manifest
+    [ -f "$b/conf/local.conf" ] || die "no build dir for '$m' ($b); is it in DEVICES?"
+    toaster_env
+    if pgrep -f "$(BITBAKE_BIN)" >/dev/null; then
+        die "bitbake is already running (a Toaster build?); wait until it finishes, or use 'clear'"
+    fi
+    if [ -s "$TOASTER_DIR/toaster.sqlite" ]; then
+        run_projects_py hold || exit 1
+        trap release_build_slot EXIT
+    fi
+    (
+        cd "$SRC/oe-core" || exit 1
+        # shellcheck source=/dev/null  # oe-core's environment script, in the volume
+        . ./oe-init-build-env "$b" >/dev/null || exit 1
+        bitbake "$@"
+    )
+    rc=$?
+    exit $rc
+}
+
 cmd_list() {
     ensure_checkout
     load_manifest
@@ -457,6 +498,9 @@ Commands:
    list             show the watches and their Toaster projects
    clear            cancel every queued or unfinished build, stop any running
                     bitbake and free Toaster's build slot (a clean slate)
+   bitbake m [args] run bitbake by hand in watch m's build dir, e.g.
+                    \`bitbake dory -c clean linux-dory\`; refused while
+                    Toaster is building, and holds off Toaster meanwhile
    anything else    is executed as-is (e.g. bash)
 EOF
 }
@@ -468,5 +512,6 @@ case "${1:-start}" in
     list)   shift; cmd_list ;;
     help)   shift; cmd_help ;;
     clear)  shift; cmd_clear ;;
+    bitbake) shift; cmd_bitbake "$@" ;;
     *)      exec "$@" ;;
 esac

@@ -154,6 +154,29 @@ def do_clear():
                     "cancelled by 'asteroid-toaster clear'")
 
 
+def do_hold():
+    # Take Toaster's build environment for a bitbake run by hand, so runbuilds
+    # can't start a queued build in the same (shared) TMPDIR meanwhile.  One
+    # atomic free -> running update; fails if Toaster is using it.  LOCK_RUNNING
+    # because runbuilds' cleanup frees a LOCK_LOCK after 30 seconds.
+    from bldcontrol.models import BuildEnvironment
+    taken = BuildEnvironment.objects.filter(
+        lock=BuildEnvironment.LOCK_FREE).update(lock=BuildEnvironment.LOCK_RUNNING)
+    if not taken:
+        say("Toaster's build environment is in use; try again when it is idle")
+        raise SystemExit(1)
+
+
+def do_release():
+    # Undo do_hold.  While held, runbuilds could not start a build, so the
+    # running lock is ours.  Then start anything queued meanwhile.
+    from bldcontrol.models import BuildEnvironment
+    BuildEnvironment.objects.filter(
+        lock=BuildEnvironment.LOCK_RUNNING).update(lock=BuildEnvironment.LOCK_FREE)
+    if os.environ.get("AT_SIGNAL", "1") == "1":
+        signal_runbuilds()
+
+
 def do_list():
     for m in machines:
         project = Project.objects.filter(name=pname(m)).first()
@@ -166,4 +189,5 @@ def do_list():
 
 
 {"import": do_import, "queue": do_queue, "list": do_list,
- "recover": do_recover, "clear": do_clear}[mode]()
+ "recover": do_recover, "clear": do_clear,
+ "hold": do_hold, "release": do_release}[mode]()

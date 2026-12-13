@@ -76,3 +76,8 @@ You can get a list of the status of all projects:
 podman exec asteroid-toaster asteroid-toaster list
 ```
 
+To run `bitbake` by hand in one watch's build directory (here, cleaning `dory`'s kernel), use the `bitbake` command rather than calling `bitbake` directly:
+```
+podman exec -it asteroid-toaster asteroid-toaster bitbake dory -c clean linux-dory
+```
+Because all watches share one `tmp` directory, it refuses to start while Toaster is building, and it keeps Toaster from starting a queued build until it has finished.
