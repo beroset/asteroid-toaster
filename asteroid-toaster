@@ -21,7 +21,10 @@
 #   PROJECT_PREFIX   Toaster project name prefix (default "asteroid-")
 #   BB_NUMBER_THREADS, PARALLEL_MAKE
 #                    written into every build dir if set (~2 GB RAM per thread)
-#   RM_WORK=1        inherit rm_work to keep per-watch tmp/ small
+#   RM_WORK=1        inherit rm_work to keep tmp/ small
+#   SHARE_TMPDIR=0   give each watch its own build-<machine>/tmp instead of
+#                    one /asteroid/tmp shared by all (the default, like the
+#                    single build/tmp that prepare-build.sh uses)
 #   FULL_BUILDHISTORY=1
 #                    keep buildhistory's per-package records and git commits
 #                    (by default only the image data Toaster shows is kept)
@@ -209,6 +212,16 @@ EOF
                 echo "PERSISTENT_DIR = \"$WORKDIR/persistent\""
             fi
         fi
+        # One TMPDIR for every watch, as with prepare-build.sh's single build/
+        # (it switches MACHINE in one build dir).  A task another watch already
+        # ran is then just a stamp check, not a restore from sstate, and shared
+        # native/cross/arch output exists once on disk.  Work, stamp and deploy
+        # dirs are already split per architecture and machine inside TMPDIR,
+        # and TMPDIR is excluded from task hashes.  Stamps are named by unihash,
+        # so this relies on the shared hash-equivalence database above.
+        # Only one bitbake may use it at a time: Toaster runs one build at a
+        # time, and bitbake by hand should only run while Toaster is idle.
+        [ "${SHARE_TMPDIR:-1}" = 1 ]    && echo "TMPDIR = \"$WORKDIR/tmp\""
         [ -n "${BB_NUMBER_THREADS:-}" ] && echo "BB_NUMBER_THREADS = \"$BB_NUMBER_THREADS\""
         [ -n "${PARALLEL_MAKE:-}" ]     && echo "PARALLEL_MAKE = \"$PARALLEL_MAKE\""
         [ "${RM_WORK:-0}" = 1 ]         && echo 'INHERIT += "rm_work"'
@@ -311,6 +324,9 @@ cmd_start() {
     load_manifest
     clone_layers
     resolve_devices
+    if [ "${SHARE_TMPDIR:-1}" = 1 ] && [ "${SHARE_HASHEQUIV:-1}" != 1 ]; then
+        warn "SHARE_TMPDIR=1 with SHARE_HASHEQUIV=0: watches will keep re-running each other's tasks in the shared tmp/"
+    fi
     log "Preparing build dirs for: ${selected[*]}"
     local m
     for m in "${selected[@]}"; do prepare_builddir "$m"; done

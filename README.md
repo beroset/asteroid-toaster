@@ -35,6 +35,12 @@ This runs the container in detached mode (`-d`), creating a running instance nam
 It keeps the existing user id (`--userns keep-id`) and exposes the IPv4 port 8000 in the container as port 8000 on the host.  
 It further specifies that [`RM_WORK`](https://docs.yoctoproject.org/dev/ref-manual/classes.html#ref-classes-rm-work) should be used, which saves a lot of disk space by deleting the work directory after each successful recipe build.
 
+All watches build in one shared `tmp` directory (`~/asteroid-toaster/tmp`), just as `prepare-build.sh` builds every machine in a single `build/tmp`.
+Work that one watch has already done (native tools, the cross toolchain, packages shared by watches with the same CPU architecture) is reused by the others directly, instead of being restored from the sstate cache into a separate `tmp` for each watch.
+Each watch still has its own build directory (`build-<machine>`) with its own `conf/local.conf`.
+Because the `tmp` directory is shared, only one `bitbake` may run at a time: Toaster builds one watch at a time, so only run `bitbake` by hand while no Toaster build is running.
+To give each watch its own `tmp` directory instead, add `-e SHARE_TMPDIR=0`.
+
 ## Using the container
 You can check to see if the container is fully initialized by either launching a browser and and opening the toaster UI running in the container:
 
