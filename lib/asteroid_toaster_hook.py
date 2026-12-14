@@ -13,8 +13,18 @@ It also fixes the format of the variables Toaster writes into local.conf:
   * the merged-config writer uses '%s="%s"', and bitbake 2.18 warns about each
     line ("has a lack of whitespace around the assignment").
 
-This patches the module when Toaster imports it.  The two oe-core fixes only
-apply to bitbake >= 2.16; the spacing fix applies to every version.
+And it fixes how Toaster's UI process (bb.ui.buildinfohelper) stores an
+image's file list after a build:
+  * for a regular file directly in the image root (/init, /default.prop on
+    Android-based watches) the file loop computes the parent path as ""
+    (the directory loop turns that into "/", the file loop doesn't), the
+    lookup raises "Target_File matching query does not exist", and the rest
+    of that image's file list is never stored.  Present in every bitbake up
+    to at least master of 2026-12-10.
+
+This patches each module when Toaster imports it.  The two oe-core fixes only
+apply to bitbake >= 2.16; the spacing and root-file fixes apply to every
+version.
 """
 import builtins
 import importlib.abc
@@ -23,7 +33,6 @@ import os
 import re
 import sys
 
-_TARGET = "bldcontrol.localhostbecontroller"
 _RELEASE = "asteroid"          # the Release asteroid-toaster creates
 
 
@@ -121,9 +130,32 @@ def _patch(module):
     cls.triggerBuild = triggerBuild
 
 
+def _patch_buildinfohelper(module):
+    cls = getattr(module, "ORMWrapper", None)
+    if cls is None or getattr(cls, "_asteroid_patched", False):
+        return
+    orig_cached_get = cls._cached_get
+
+    def _cached_get(self, clazz, **kwargs):
+        # A root-level file's parent comes out as "": the image root is "/".
+        if getattr(clazz, "__name__", "") == "Target_File" and kwargs.get("path") == "":
+            kwargs["path"] = "/"
+        return orig_cached_get(self, clazz, **kwargs)
+
+    cls._cached_get = _cached_get
+    cls._asteroid_patched = True
+
+
+_PATCHERS = {
+    "bldcontrol.localhostbecontroller": _patch,
+    "bb.ui.buildinfohelper": _patch_buildinfohelper,
+}
+
+
 class _Finder(importlib.abc.MetaPathFinder):
     def find_spec(self, name, path, target=None):
-        if name != _TARGET:
+        patcher = _PATCHERS.get(name)
+        if patcher is None:
             return None
         sys.meta_path.remove(self)
         try:
@@ -136,7 +168,7 @@ class _Finder(importlib.abc.MetaPathFinder):
 
         def exec_and_patch(module):
             exec_module(module)
-            _patch(module)
+            patcher(module)
 
         spec.loader.exec_module = exec_and_patch
         return spec
