@@ -241,6 +241,8 @@ EOF
             else
                 echo "PERSISTENT_DIR = \"$WORKDIR/persistent\""
             fi
+        else
+            echo 'BB_HASHSERVE_DB_DIR = "${SSTATE_DIR}"'
         fi
         # One TMPDIR for every watch, as with prepare-build.sh's single build/
         # (it switches MACHINE in one build dir).  A task another watch already
