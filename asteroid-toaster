@@ -28,6 +28,11 @@
 #   SHARE_TMPDIR=0   give each watch its own build-<machine>/tmp instead of
 #                    one /asteroid/tmp shared by all (the default, like the
 #                    single build/tmp that prepare-build.sh uses)
+#   SHARE_CACHE=0    give each watch its own bitbake persistent caches
+#                    (build-<machine>/cache) instead of one /asteroid/persistent
+#   SHARE_BUILDHISTORY=0
+#                    give each watch its own build-<machine>/buildhistory
+#                    instead of one /asteroid/buildhistory
 #   FULL_BUILDHISTORY=1
 #                    keep buildhistory's per-package records and git commits
 #                    (by default only the image data Toaster shows is kept)
@@ -238,10 +243,11 @@ EOF
         if [ "${SHARE_HASHEQUIV:-1}" = 1 ]; then
             if grep -q BB_HASHSERVE_DB_DIR "$SRC/oe-core/bitbake/lib/bb/cooker.py" 2>/dev/null; then
                 echo "BB_HASHSERVE_DB_DIR = \"$WORKDIR/hashserv\""
-            else
+            elif [ "${SHARE_CACHE:-1}" != 1 ]; then   # SHARE_CACHE sets it below
                 echo "PERSISTENT_DIR = \"$WORKDIR/persistent\""
             fi
         else
+            # shellcheck disable=SC2016  # ${SSTATE_DIR} is for bitbake, not the shell
             echo 'BB_HASHSERVE_DB_DIR = "${SSTATE_DIR}"'
         fi
         # One TMPDIR for every watch, as with prepare-build.sh's single build/
@@ -254,6 +260,18 @@ EOF
         # Only one bitbake may use it at a time: Toaster runs one build at a
         # time, and bitbake by hand should only run while Toaster is idle.
         [ "${SHARE_TMPDIR:-1}" = 1 ]    && echo "TMPDIR = \"$WORKDIR/tmp\""
+        # bitbake's persistent caches (PERSISTENT_DIR, ${TOPDIR}/cache by
+        # default): parsed Python/shell snippets (bb_codeparser.dat), local
+        # file checksums, unihashes from the hash server and resolved SRCREV
+        # tags.  All keyed and merged under bitbake's own lock files, so one
+        # copy serves every watch, and the GitHub lookups behind tag SRCREVs
+        # happen once instead of once per watch.  sanity.bbclass hard-codes
+        # ${TOPDIR}/cache/sanity_info, so each build dir keeps that one file.
+        [ "${SHARE_CACHE:-1}" = 1 ]     && echo "PERSISTENT_DIR = \"$WORKDIR/persistent\""
+        # buildhistory is laid out by architecture and machine already, being
+        # meant for one build dir serving several machines; Toaster finds each
+        # image's data through BUILDHISTORY_DIR_IMAGE, which follows this.
+        [ "${SHARE_BUILDHISTORY:-1}" = 1 ] && echo "BUILDHISTORY_DIR = \"$WORKDIR/buildhistory\""
         [ -n "${BB_NUMBER_THREADS:-}" ] && echo "BB_NUMBER_THREADS = \"$BB_NUMBER_THREADS\""
         [ -n "${PARALLEL_MAKE:-}" ]     && echo "PARALLEL_MAKE = \"$PARALLEL_MAKE\""
         [ "${RM_WORK:-0}" = 1 ]         && echo 'INHERIT += "rm_work"'
