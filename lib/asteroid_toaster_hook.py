@@ -21,6 +21,10 @@ image's file list after a build:
     lookup raises "Target_File matching query does not exist", and the rest
     of that image's file list is never stored.  Present in every bitbake up
     to at least master of 2026-12-10.
+  * a build started from Toaster reuses the Build record created when it
+    was queued, and its start time is never updated, so its duration
+    includes all the time it waited in the queue (hours, when every watch
+    is queued at once).  Also still in master of 2026-12-10.
 
 This patches each module when Toaster imports it.  The two oe-core fixes only
 apply to bitbake >= 2.16; the spacing and root-file fixes apply to every
@@ -142,7 +146,22 @@ def _patch_buildinfohelper(module):
             kwargs["path"] = "/"
         return orig_cached_get(self, clazz, **kwargs)
 
+    orig_get_build = cls.get_or_create_build_object
+
+    def get_or_create_build_object(self, brbe, *args, **kwargs):
+        build = orig_get_build(self, brbe, *args, **kwargs)
+        if brbe is not None:
+            # Toaster-triggered: the record dates from when it was queued.
+            # Start the clock now, when the build really starts (or at the
+            # event time, where bitbake passes one).
+            from django.utils import timezone
+            started_on = kwargs.get("started_on") or (args[1] if len(args) > 1 else None)
+            build.started_on = started_on or timezone.now()
+            build.save()
+        return build
+
     cls._cached_get = _cached_get
+    cls.get_or_create_build_object = get_or_create_build_object
     cls._asteroid_patched = True
 
 
