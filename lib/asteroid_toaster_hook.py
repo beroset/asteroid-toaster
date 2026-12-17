@@ -26,6 +26,14 @@ image's file list after a build:
     includes all the time it waited in the queue (hours, when every watch
     is queued at once).  Also still in master of 2026-12-10.
 
+And it shows, on the build dashboard, how long a build waited in Toaster's
+queue before it started, next to the build time:
+  * registers a secondsbetween template filter, and adds the line to
+    builddashboard.html as Django reads it, the same way as the upstream
+    "toaster: show how long a build waited in the queue" patch.  Both step
+    aside once Toaster has that patch, and the template is left alone if
+    its build time markup isn't recognised.
+
 This patches each module when Toaster imports it.  The two oe-core fixes only
 apply to bitbake >= 2.16; the spacing and root-file fixes apply to every
 version.
@@ -165,9 +173,65 @@ def _patch_buildinfohelper(module):
     cls._asteroid_patched = True
 
 
+def _patch_projecttags(module):
+    register = getattr(module, "register", None)
+    if register is None or "secondsbetween" in register.filters:
+        return
+
+    def secondsbetween(start, end):
+        """Seconds from datetime start to datetime end; 0 if either is missing"""
+        try:
+            return max((end - start).total_seconds(), 0)
+        except TypeError:
+            return 0
+
+    register.filter(name="secondsbetween")(secondsbetween)
+
+
+# The build time on the build dashboard, as in bitbake 2.12 to master:
+_BUILD_TIME_END = re.compile(
+    r"\{\{ build\.timespent_seconds\|sectohms \}\}\s*\{% endif %\}\s*</span>\n")
+_QUEUE_WAIT = """\
+        {% with request=build.get_buildrequest %}{% if request %}
+          {% with wait=request.created|secondsbetween:build.started_on %}{% if wait %}
+            <span class="text-muted">(after {{ wait|sectohms }} in the queue)</span>
+          {% endif %}{% endwith %}
+        {% endif %}{% endwith %}
+"""
+
+
+def _add_queue_wait(source):
+    if "in the queue" in source:            # Toaster already shows it
+        return source
+    m = _BUILD_TIME_END.search(source)
+    if m is None:                           # markup changed: leave it alone
+        return source
+    return source[:m.end()] + _QUEUE_WAIT + source[m.end():]
+
+
+def _patch_template_loader(module):
+    cls = getattr(module, "Loader", None)
+    if cls is None or getattr(cls, "_asteroid_patched", False):
+        return
+    orig_get_contents = cls.get_contents
+
+    def get_contents(self, origin):
+        source = orig_get_contents(self, origin)
+        if origin.template_name == "builddashboard.html":
+            source = _add_queue_wait(source)
+        return source
+
+    cls.get_contents = get_contents
+    cls._asteroid_patched = True
+
+
 _PATCHERS = {
     "bldcontrol.localhostbecontroller": _patch,
     "bb.ui.buildinfohelper": _patch_buildinfohelper,
+    "toastergui.templatetags.projecttags": _patch_projecttags,
+    # app_directories.Loader, which finds Toaster's templates, inherits
+    # get_contents from this one.
+    "django.template.loaders.filesystem": _patch_template_loader,
 }
 
 
